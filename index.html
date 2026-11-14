@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>폰 → PC 전송</title>
+<style>
+  :root { --bg:#f4f5f7; --card:#fff; --fg:#16181d; --mut:#6b7280; --acc:#2563eb; --ok:#16a34a; --bad:#dc2626; --line:#e5e7eb; --track:#e5e7eb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0f1115; --card:#191c22; --fg:#e8eaed; --mut:#9aa3b2; --acc:#5b8dff; --ok:#4ade80; --bad:#f87171; --line:#2a2f3a; --track:#2a2f3a; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family:system-ui,-apple-system,"Malgun Gothic",sans-serif; -webkit-text-size-adjust:100%; }
+  main { max-width:560px; margin:0 auto; padding:20px 16px 48px; }
+  h1 { font-size:20px; margin:4px 0 2px; }
+  .mut { color:var(--mut); font-size:13px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-top:14px; }
+  .btn { display:block; width:100%; border:0; border-radius:12px; padding:16px; font-size:17px; font-weight:600; text-align:center; cursor:pointer; background:var(--acc); color:#fff; font-family:inherit; }
+  .btn.sec { background:transparent; color:var(--acc); border:1px solid var(--line); font-size:15px; padding:12px; margin-top:10px; }
+  .btn[disabled], .btn.off { opacity:.4; pointer-events:none; }
+  .opt { display:flex; justify-content:space-between; align-items:center; margin-top:14px; font-size:14px; }
+  select { font-size:15px; padding:6px 8px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--fg); }
+  .bar { height:12px; background:var(--track); border-radius:6px; overflow:hidden; margin:12px 0 10px; }
+  .bar > i { display:block; height:100%; width:0; background:var(--acc); border-radius:6px; transition:width .3s linear; }
+  .bar.done > i { background:var(--ok); }
+  .pct { font-size:34px; font-weight:700; font-variant-numeric:tabular-nums; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:8px 12px; font-size:14px; font-variant-numeric:tabular-nums; }
+  .grid b { display:block; font-size:16px; }
+  .act { font-size:12px; color:var(--mut); margin-top:12px; }
+  .act div { display:flex; gap:8px; padding:3px 0; }
+  .act span:first-child { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; direction:rtl; text-align:left; }
+  .act span:last-child { font-variant-numeric:tabular-nums; }
+  #msg { margin-top:12px; font-size:14px; }
+  #msg.bad { color:var(--bad); } #msg.ok { color:var(--ok); font-weight:600; }
+  #fails { font-size:12px; color:var(--bad); margin-top:8px; max-height:160px; overflow:auto; word-break:break-all; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>폰 → PC 전송</h1>
+  <div class="mut" id="info" style="word-break:break-all">PC에 연결 중…</div>
+  <div id="via" hidden style="font-size:13px;font-weight:600;margin-top:6px"></div>
+  <div id="sec" hidden style="font-size:13px;margin-top:8px;color:var(--bad)">
+    HTTP 주소로 접속 중입니다. 이 주소에서는 화면이 꺼지면 전송이 멈춥니다.
+    <a id="secLink" href="#" style="color:var(--acc);font-weight:600">HTTPS 주소로 다시 열기</a>
+  </div>
+
+  <div class="card">
+    <label class="btn" id="dirBtn">폴더 선택
+      <input type="file" id="dir" webkitdirectory multiple hidden>
+    </label>
+    <label class="btn sec" id="fileBtn">파일만 골라서 보내기
+      <input type="file" id="files" multiple hidden>
+    </label>
+    <div class="opt">
+      <span>동시 전송 수</span>
+      <select id="conc">
+        <option>1</option><option>2</option><option>3</option>
+        <option selected>4</option><option>6</option>
+      </select>
+    </div>
+    <div class="mut" id="pickNote" hidden style="margin-top:10px">폴더를 고르고 "업로드"를 누른 뒤, 폰이 파일 목록을 읽는 동안 이 화면에 변화가 없을 수 있습니다. 파일이 수천 개면 1~2분 걸립니다. 그대로 기다려 주세요.</div>
+    <div class="mut" id="noDir" hidden style="margin-top:10px">이 브라우저는 폴더 선택을 지원하지 않습니다. Chrome 최신 버전을 사용해 주세요.</div>
+  </div>
+
+  <div class="card" id="prog" hidden>
+    <div class="pct"><span id="pct">0</span>%</div>
+    <div class="bar" id="bar"><i id="fill"></i></div>
+    <div class="grid">
+      <div><span class="mut">파일</span><b id="cnt">0 / 0</b></div>
+      <div><span class="mut">용량</span><b id="size">0 / 0</b></div>
+      <div><span class="mut">속도</span><b id="speed">-</b></div>
+      <div><span class="mut">남은 시간</span><b id="eta">-</b></div>
+    </div>
+    <div id="wake" hidden style="font-size:13px;margin-top:12px"></div>
+    <div class="act" id="act"></div>
+    <div id="msg"></div>
+    <div id="fails"></div>
+    <button class="btn sec" id="stopBtn" hidden>일시정지</button>
+    <button class="btn sec" id="retryBtn" hidden>실패한 파일 다시 보내기</button>
+  </div>
+
+  <div class="mut" style="margin-top:14px;line-height:1.6">
+    전송 중에는 이 탭을 열어 둔 채로 두세요(다른 앱으로 전환하거나 전원 버튼으로 화면을 끄면 멈춥니다). HTTPS 주소로 접속하면 전송이 끝날 때까지 화면이 자동으로 켜져 있습니다. 중간에 끊겨도 같은 폴더를 다시 선택하면 이미 보낸 파일은 건너뛰고 이어서 보냅니다.
+  </div>
+</main>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const MAX_RETRY = 5;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// 항목 상태: 0 대기, 1 전송 중, 2 완료, 3 실패
+let items = [];
+let cursor = 0, running = false, stopReq = false, userStopped = false;
+let totalBytes = 0, doneBytes = 0, doneFiles = 0, skipped = 0;
+let xfer = 0, samples = [], timer = null, wake = null, pcFree = null;
+const activeSet = new Set();
+const xhrs = new Set();
+
+function fmtBytes(n) {
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? n : n.toFixed(n < 10 ? 2 : 1)) + ' ' + u[i];
+}
+function fmtTime(s) {
+  if (!isFinite(s) || s < 0) return '-';
+  s = Math.round(s);
+  if (s < 60) return s + '초';
+  if (s < 3600) return Math.floor(s / 60) + '분 ' + (s % 60) + '초';
+  return Math.floor(s / 3600) + '시간 ' + Math.floor(s % 3600 / 60) + '분';
+}
+function setMsg(text, cls) { const m = $('msg'); m.textContent = text || ''; m.className = cls || ''; }
+
+// ---------- 서버 통신 ----------
+
+async function check(list) {
+  const r = await fetch('api/check', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ files: list.map(i => [i.p, i.s]) }),
+  });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return (await r.json()).r;
+}
+
+function markDone(it) { it.st = 2; doneFiles++; doneBytes += it.s; }
+
+// 대기 중인 항목들을 PC와 비교: 이미 있는 파일은 건너뛰고, 받다 만 파일은 이어받을 위치를 얻는다
+async function refreshPending() {
+  const pend = items.filter(i => i.st === 0);
+  if (!pend.length) return;
+  const r = await check(pend);
+  pend.forEach((it, k) => {
+    const v = r[k];
+    if (v === -1) { markDone(it); skipped++; }
+    else if (v === -2) { it.st = 3; it.err = 'PC에 저장할 수 없는 경로'; }
+    else it.off = v;
+  });
+}
+
+function put(it) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open('PUT', 'api/put?p=' + encodeURIComponent(it.p) + '&s=' + it.s + '&o=' + it.off + '&m=' + it.m);
+    let last = 0;
+    x.upload.onprogress = e => { xfer += e.loaded - last; last = e.loaded; it.sent = e.loaded; };
+    x.onload = () => {
+      xhrs.delete(x);
+      if (x.status === 200) { xfer += (it.s - it.off) - last; resolve(); }
+      else reject(new Error('HTTP ' + x.status));
+    };
+    x.onerror = x.onabort = x.ontimeout = () => { xhrs.delete(x); reject(new Error('연결 오류')); };
+    xhrs.add(x);
+    x.send(it.off ? it.f.slice(it.off) : it.f);
+  });
+}
+
+async function transfer(it) {
+  it.st = 1; it.sent = 0;
+  activeSet.add(it);
+  for (let attempt = 0; ; attempt++) {
+    try { await put(it); markDone(it); break; }
+    catch (e) {
+      it.sent = 0;
+      if (stopReq) { it.st = 0; break; }
+      if (attempt >= MAX_RETRY) { it.st = 3; it.err = e.message; break; }
+      await sleep(Math.min(8000, 500 * 2 ** attempt));
+      if (stopReq) { it.st = 0; break; }
+      try {
+        const [v] = await check([it]);
+        if (v === -1) { markDone(it); break; }
+        if (v >= 0) it.off = v;
+      } catch {}
+    }
+  }
+  activeSet.delete(it);
+}
+
+function nextItem() {
+  while (cursor < items.length) { const it = items[cursor++]; if (it.st === 0) return it; }
+  return null;
+}
+async function worker() {
+  for (;;) {
+    if (stopReq) return;
+    const it = nextItem();
+    if (!it) return;
+    await transfer(it);
+  }
+}
+
+// ---------- 작업 제어 ----------
+
+async function begin() {
+  if (running) return;
+  running = true; stopReq = false; userStopped = false;
+  setBusy(true);
+  $('prog').hidden = false; $('retryBtn').hidden = true; $('stopBtn').hidden = false;
+  $('stopBtn').textContent = '일시정지';
+  $('bar').classList.remove('done');
+  setMsg('PC에 있는 파일과 비교 중…');
+  render();
+  try {
+    await refreshPending();
+  } catch (e) {
+    running = false; setBusy(false);
+    setMsg('PC에 연결할 수 없습니다. 같은 Wi-Fi인지, PC의 서버 창이 켜져 있는지 확인하세요.', 'bad');
+    $('stopBtn').hidden = true; $('retryBtn').hidden = false; $('retryBtn').textContent = '다시 시도';
+    return;
+  }
+  const remain = totalBytes - doneBytes;
+  if (pcFree != null && remain > pcFree &&
+      !confirm('PC 여유 공간(' + fmtBytes(pcFree) + ')이 보낼 용량(' + fmtBytes(remain) + ')보다 적습니다. 그래도 계속할까요?')) {
+    running = false; setBusy(false); setMsg('취소했습니다.'); $('stopBtn').hidden = true;
+    return;
+  }
+  setMsg(skipped ? '이미 PC에 있는 ' + skipped.toLocaleString() + '개는 건너뜁니다.' : '');
+  cursor = 0; samples = [];
+  acquireWake();
+  timer = setInterval(render, 400);
+  await Promise.all(Array.from({ length: +$('conc').value }, worker));
+  clearInterval(timer); timer = null;
+  running = false;
+  releaseWake();
+  setBusy(false);
+  finishUi();
+}
+
+function finishUi() {
+  render();
+  const fails = items.filter(i => i.st === 3);
+  const pending = items.some(i => i.st === 0);
+  $('stopBtn').hidden = !pending;
+  $('stopBtn').textContent = '이어서 전송';
+  $('retryBtn').hidden = !fails.length || pending;
+  $('retryBtn').textContent = '실패한 파일 다시 보내기 (' + fails.length + ')';
+  $('fails').textContent = fails.slice(0, 50).map(i => i.p + ' — ' + (i.err || '')).join('\n');
+  $('fails').style.whiteSpace = 'pre-wrap';
+  if (pending) setMsg('일시정지됨. 이어서 전송을 누르면 계속합니다.');
+  else if (fails.length) setMsg(fails.length.toLocaleString() + '개 파일을 보내지 못했습니다.', 'bad');
+  else {
+    $('bar').classList.add('done');
+    setMsg('완료! ' + items.length.toLocaleString() + '개 파일이 PC에 저장됐습니다.' +
+      (skipped ? ' (이미 있던 ' + skipped.toLocaleString() + '개 포함)' : ''), 'ok');
+    if (navigator.vibrate) navigator.vibrate(200);
+  }
+}
+
+function stop() {
+  userStopped = true; stopReq = true;
+  for (const x of [...xhrs]) x.abort();
+}
+
+function retryFailed() {
+  for (const it of items) if (it.st === 3) { it.st = 0; it.err = ''; }
+  $('fails').textContent = '';
+  begin();
+}
+
+function pick(fileList) {
+  if (running || !fileList || !fileList.length) return;
+  items = Array.from(fileList, f => ({
+    f, p: f.webkitRelativePath || f.name, s: f.size, m: f.lastModified || 0,
+    off: 0, sent: 0, st: 0, err: '',
+  }));
+  totalBytes = items.reduce((a, i) => a + i.s, 0);
+  doneBytes = 0; doneFiles = 0; skipped = 0; xfer = 0;
+  $('fails').textContent = '';
+  begin();
+}
+
+// ---------- 화면 ----------
+
+function setBusy(b) {
+  $('dirBtn').classList.toggle('off', b); $('fileBtn').classList.toggle('off', b);
+  $('conc').disabled = b;
+}
+
+function render() {
+  let cur = doneBytes;
+  for (const it of activeSet) if (it.st === 1) cur += it.off + it.sent;
+  const pct = totalBytes ? cur / totalBytes * 100 : (items.length ? doneFiles / items.length * 100 : 0);
+  $('pct').textContent = pct >= 100 ? '100' : pct.toFixed(1);
+  $('fill').style.width = Math.min(100, pct) + '%';
+  $('cnt').textContent = doneFiles.toLocaleString() + ' / ' + items.length.toLocaleString();
+  $('size').textContent = fmtBytes(cur) + ' / ' + fmtBytes(totalBytes);
+
+  const now = performance.now();
+  samples.push([now, xfer]);
+  while (samples.length > 2 && now - samples[0][0] > 6000) samples.shift();
+  let speed = 0;
+  if (running && samples.length > 1) {
+    const [t0, b0] = samples[0];
+    speed = (xfer - b0) / ((now - t0) / 1000);
+  }
+  $('speed').textContent = running && speed > 0 ? fmtBytes(speed) + '/s' : '-';
+  $('eta').textContent = running && speed > 0 ? fmtTime((totalBytes - cur) / speed) : '-';
+
+  const act = $('act');
+  act.textContent = '';
+  for (const it of activeSet) {
+    const row = document.createElement('div');
+    const a = document.createElement('span'); a.textContent = '‎' + it.p;
+    const b = document.createElement('span');
+    b.textContent = it.s ? Math.floor((it.off + it.sent) / it.s * 100) + '%' : '';
+    row.append(a, b); act.append(row);
+  }
+}
+
+// 화면 켜짐 유지 (Wake Lock). 브라우저가 HTTPS 페이지에서만 허용한다.
+function setWake(text, good) {
+  const w = $('wake');
+  w.textContent = text; w.style.color = good ? 'var(--ok)' : 'var(--bad)'; w.hidden = !text;
+}
+async function acquireWake() {
+  if (!('wakeLock' in navigator)) {
+    setWake('이 연결에서는 화면 켜짐 유지를 쓸 수 없습니다. 화면이 꺼지지 않게 해 주세요.', false);
+    return;
+  }
+  if (wake) return;
+  try {
+    const w = await navigator.wakeLock.request('screen');
+    if (!running) { try { w.release(); } catch {} return; } // 요청하는 사이에 전송이 끝난 경우
+    wake = w;
+    // 탭이 가려지거나 전원 버튼으로 화면을 끄면 브라우저가 잠금을 푼다 -> 다시 보이면 재요청(visibilitychange)
+    w.addEventListener('release', () => {
+      if (wake === w) wake = null;
+      if (running) setWake('화면 켜짐 유지가 풀렸습니다. 이 탭을 다시 열어 두세요.', false);
+    });
+    setWake('화면 켜짐 유지 중 · 전송이 끝날 때까지 화면이 꺼지지 않습니다', true);
+  } catch {
+    setWake('화면 켜짐 유지를 켜지 못했습니다(절전 모드일 수 있음). 화면이 꺼지지 않게 해 주세요.', false);
+  }
+}
+function releaseWake() {
+  const w = wake; wake = null;
+  try { if (w) w.release(); } catch {}
+  setWake('', true);
+}
+
+// ---------- 이벤트 ----------
+
+$('dir').addEventListener('click', () => { $('pickNote').hidden = false; });
+$('dir').addEventListener('cancel', () => { $('pickNote').hidden = true; });
+$('dir').onchange = e => { const fl = [...e.target.files]; e.target.value = ''; $('pickNote').hidden = true; pick(fl); };
+$('files').onchange = e => { const fl = [...e.target.files]; e.target.value = ''; pick(fl); };
+$('stopBtn').onclick = () => { if (running) { stop(); $('stopBtn').textContent = '정지하는 중…'; } else begin(); };
+$('retryBtn').onclick = retryFailed;
+
+// 화면이 꺼졌다 켜진 뒤: 실패한 파일이 있으면 자동으로 다시 시도
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (running) acquireWake();
+  else if (!userStopped && items.some(i => i.st === 3)) retryFailed();
+});
+window.addEventListener('beforeunload', e => { if (running) { e.preventDefault(); e.returnValue = ''; } });
+
+if (!('webkitdirectory' in HTMLInputElement.prototype)) { $('dirBtn').hidden = true; $('noDir').hidden = false; }
+
+fetch('api/info').then(r => r.json()).then(i => {
+  pcFree = i.free;
+  $('info').textContent = 'PC(' + i.host + ') 저장 위치: ' + i.dest + (i.free != null ? ' · 여유 ' + fmtBytes(i.free) : '');
+  if (location.protocol === 'http:' && i.via !== 'local' && i.httpsPort) {
+    $('secLink').href = 'https://' + location.hostname + ':' + i.httpsPort + location.pathname;
+    $('sec').hidden = false;
+  }
+  const v = $('via');
+  if (i.via === 'usb') { v.textContent = 'USB 테더링으로 연결됨 (가장 빠름)'; v.style.color = 'var(--ok)'; v.hidden = false; }
+  else if (i.via === 'lan') { v.textContent = 'Wi-Fi로 연결됨 · USB 케이블 + USB 테더링을 쓰면 더 빠릅니다'; v.style.color = 'var(--mut)'; v.style.fontWeight = '400'; v.hidden = false; }
+}).catch(() => { $('info').textContent = 'PC에 연결할 수 없습니다. 주소와 Wi-Fi를 확인하세요.'; });
+</script>
+</body>
+</html>
