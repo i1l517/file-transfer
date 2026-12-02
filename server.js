@@ -1,6 +1,6 @@
 'use strict';
-// 폰 -> PC 고속 파일 전송 서버 (의존성 없음, Node 18.15+)
-// 사용법: node server.js [저장할 폴더] [--no-open]
+// 폰 <-> PC 고속 파일 전송 서버 (의존성 없음, Node 18.15+)
+// 사용법: node server.js [저장할 폴더] [--send=보낼 폴더] [--no-open]
 
 const http = require('http');
 const https = require('https');
@@ -10,23 +10,29 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { pipeline } = require('stream');
+const zlib = require('zlib');
 const { exec, execFile } = require('child_process');
 
 const args = process.argv.slice(2);
 const NO_OPEN = args.includes('--no-open');
 const destArg = args.find(a => !a.startsWith('--'));
 const DEST = path.resolve(destArg || path.join(__dirname, 'received'));
+const sendArg = args.find(a => a.startsWith('--send='));
+// PC -> 폰: 이 폴더에 넣은 파일이 폰 화면의 "받기" 탭에 나타난다
+const OUTBOX = path.resolve(sendArg ? sendArg.slice(7) : process.env.SEND_DIR || path.join(__dirname, 'send'));
 const START_PORT = Number(process.env.PORT) || 8080;             // HTTP: PC 안내 화면 + 예비 주소
 const START_HTTPS_PORT = Number(process.env.HTTPS_PORT) || 8443; // HTTPS: 폰이 접속하는 기본 주소
 let HTTP_PORT = 0, HTTPS_PORT = 0;                               // 실제로 열린 포트
 const PART = '.xfer-part'; // 전송 중인 파일의 임시 확장자
 const TOKEN = loadToken();
 
-const stats = { files: 0, bytes: 0, active: 0, last: '' };
+const stats = { files: 0, bytes: 0, active: 0, last: '', sentFiles: 0, sentBytes: 0, lastSent: '' };
 const active = new Map(); // part 경로 -> { req, done }
 const madeDirs = new Set();
 
 fs.mkdirSync(DEST, { recursive: true });
+fs.mkdirSync(OUTBOX, { recursive: true });
+const OUTBOX_REAL = fs.realpathSync(OUTBOX);
 
 // ---------- helpers ----------
 
@@ -353,6 +359,279 @@ async function handlePut(req, res, q) {
   req.on('data', c => { stats.bytes += c.length; });
 }
 
+// ---------- PC -> 폰 (보낼 폴더) ----------
+
+// 폰에서 온 상대 경로를 base 안의 실제 경로로. 이름을 바꾸지 않고, 이상한 경로면 null.
+function resolveIn(base, rel) {
+  if (typeof rel !== 'string' || rel.length > 4096) return null;
+  const segs = rel.split(/[\\/]+/).filter(s => s && s !== '.');
+  if (segs.some(s => s === '..' || /[<>:"|?*\x00-\x1f]/.test(s))) return null;
+  return path.join(base, ...segs);
+}
+
+// 바로가기/정션으로 보낼 폴더 밖을 가리키는 경우를 막기 위해 실제 경로로 확인
+async function outboxStat(full) {
+  try {
+    const real = await fsp.realpath(full);
+    const root = OUTBOX_REAL.endsWith(path.sep) ? OUTBOX_REAL : OUTBOX_REAL + path.sep;
+    if (real !== OUTBOX_REAL && !real.startsWith(root)) return null;
+    return await fsp.stat(real);
+  } catch { return null; }
+}
+
+const SKIP_NAMES = /^(desktop\.ini|thumbs\.db|\.ds_store)$/i;
+const LIST_LIMIT = 200000;
+
+// base 아래의 모든 파일 (바로가기/정션은 따라가지 않음). p 는 '/' 로 구분한 상대 경로.
+async function walk(base) {
+  const out = [];
+  async function rec(dir, rel) {
+    let ents;
+    try { ents = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
+    ents.sort((a, b) => a.name.localeCompare(b.name, 'ko', { numeric: true }));
+    const files = ents.filter(e => e.isFile() && !SKIP_NAMES.test(e.name) && !e.name.endsWith(PART));
+    const sts = await Promise.all(files.map(e => fsp.stat(path.join(dir, e.name)).catch(() => null)));
+    files.forEach((e, k) => {
+      if (sts[k] && out.length < LIST_LIMIT) {
+        out.push({ p: rel ? rel + '/' + e.name : e.name, s: sts[k].size, m: Math.floor(sts[k].mtimeMs), full: path.join(dir, e.name) });
+      }
+    });
+    for (const e of ents) {
+      if (out.length >= LIST_LIMIT) return;
+      if (e.isDirectory()) await rec(path.join(dir, e.name), rel ? rel + '/' + e.name : e.name);
+    }
+  }
+  await rec(base, '');
+  return out;
+}
+
+// PC 안내 화면용 요약 (1초마다 물어보므로 3초 동안 재사용)
+let outSum = { files: 0, bytes: 0, at: 0 }, outSumBusy = null;
+function outboxSummary() {
+  if (Date.now() - outSum.at > 3000 && !outSumBusy) {
+    outSumBusy = walk(OUTBOX).then(l => {
+      outSum = { files: l.length, bytes: l.reduce((a, f) => a + f.s, 0), at: Date.now() };
+    }).catch(() => {}).finally(() => { outSumBusy = null; });
+  }
+  return outSum;
+}
+
+function disposition(name) {
+  const ascii = name.replace(/[^\x20-\x7e]|["\\%]/g, '_');
+  const enc = encodeURIComponent(name).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${enc}`;
+}
+
+async function handleList(req, res) {
+  const files = await walk(OUTBOX);
+  sendJson(res, 200, { dir: OUTBOX, truncated: files.length >= LIST_LIMIT, files: files.map(f => [f.p, f.s, f.m]) });
+}
+
+// 파일 하나 내려받기. Range 를 지원해서 폰 브라우저가 끊긴 다운로드를 이어받을 수 있다.
+async function handleGet(req, res, q) {
+  const rel = q.get('p') || '';
+  const full = resolveIn(OUTBOX, rel);
+  const st = full && full !== OUTBOX && await outboxStat(full);
+  if (!st || !st.isFile()) return sendJson(res, 404, { error: 'not found' });
+  const size = st.size;
+  const etag = `"${size.toString(36)}-${Math.floor(st.mtimeMs).toString(36)}"`;
+  const lastMod = st.mtime.toUTCString();
+  const headers = {
+    'Content-Type': 'application/octet-stream',
+    'Content-Disposition': disposition(path.basename(full)),
+    'Accept-Ranges': 'bytes', 'ETag': etag, 'Last-Modified': lastMod, 'Cache-Control': 'no-store',
+  };
+  let start = 0, end = size - 1, code = 200;
+  const range = req.headers.range, ifRange = req.headers['if-range'];
+  if (range && size > 0 && (!ifRange || ifRange === etag || ifRange === lastMod)) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+    if (m && (m[1] || m[2])) {
+      if (m[1]) { start = Number(m[1]); if (m[2]) end = Math.min(Number(m[2]), size - 1); }
+      else start = Math.max(0, size - Number(m[2]));
+      if (start >= size || start > end) {
+        res.writeHead(416, { 'Content-Range': `bytes */${size}` });
+        return res.end();
+      }
+      code = 206;
+      headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+    }
+  }
+  headers['Content-Length'] = size ? end - start + 1 : 0;
+  res.writeHead(code, headers);
+  if (req.method === 'HEAD') return res.end();
+  if (size === 0) { stats.sentFiles++; stats.lastSent = rel; return res.end(); }
+  const rs = fs.createReadStream(full, { start, end, highWaterMark: 4 << 20 });
+  rs.on('data', c => { stats.sentBytes += c.length; });
+  pipeline(rs, res, err => {
+    if (!err && end === size - 1) { stats.sentFiles++; stats.lastSent = rel; }
+  });
+}
+
+// ---- zip: 압축 없이 묶기만 한다 (PC 부담이 적고, 크기를 미리 알 수 있어 폰에 진행률이 표시됨) ----
+
+const U32 = 0xffffffff;
+let CRC_T = null;
+function crc32(buf, crc) {
+  if (zlib.crc32) return zlib.crc32(buf, crc);
+  if (!CRC_T) {
+    CRC_T = new Int32Array(256);
+    for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; CRC_T[n] = c; }
+  }
+  let c = ~crc;
+  for (let i = 0; i < buf.length; i++) c = CRC_T[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return ~c >>> 0;
+}
+
+function dosDateTime(ms) {
+  const d = new Date(ms || Date.now());
+  const y = Math.min(d.getFullYear(), 2107);
+  if (y < 1980) return [0, 33];
+  return [(d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1),
+          ((y - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()];
+}
+
+const cdExtraLen = e => (e.big || e.offBig) ? 4 + (e.big ? 16 : 0) + (e.offBig ? 8 : 0) : 0;
+
+// 파일 크기만으로 zip 전체 배치를 미리 계산 (ZIP64 는 4GB 를 넘는 부분에만 쓴다)
+function planZip(files) {
+  let off = 0;
+  const entries = files.map(f => {
+    const nameBuf = Buffer.from(f.name, 'utf8');
+    const big = f.s >= U32;
+    const e = { ...f, nameBuf, big, off, offBig: off >= U32, crc: 0 };
+    off += 30 + nameBuf.length + (big ? 20 : 0) + f.s + (big ? 24 : 16);
+    return e;
+  });
+  const cdStart = off;
+  let cdSize = 0;
+  for (const e of entries) cdSize += 46 + e.nameBuf.length + cdExtraLen(e);
+  const need64 = entries.length >= 0xffff || cdStart >= U32 || cdSize >= U32;
+  return { entries, cdStart, cdSize, need64, total: cdStart + cdSize + (need64 ? 76 : 0) + 22 };
+}
+
+function localHeader(e) {
+  const [t, d] = dosDateTime(e.m);
+  const ex = e.big ? 20 : 0, n = e.nameBuf.length;
+  const b = Buffer.alloc(30 + n + ex);
+  b.writeUInt32LE(0x04034b50, 0);
+  b.writeUInt16LE(e.big ? 45 : 20, 4);
+  b.writeUInt16LE(0x0808, 6);            // 크기/CRC 는 파일 뒤(data descriptor)에, 이름은 UTF-8
+  b.writeUInt16LE(t, 10); b.writeUInt16LE(d, 12);
+  if (e.big) { b.writeUInt32LE(U32, 18); b.writeUInt32LE(U32, 22); }
+  b.writeUInt16LE(n, 26); b.writeUInt16LE(ex, 28);
+  e.nameBuf.copy(b, 30);
+  if (e.big) { b.writeUInt16LE(1, 30 + n); b.writeUInt16LE(16, 32 + n); }
+  return b;
+}
+
+function dataDescriptor(e) {
+  const b = Buffer.alloc(e.big ? 24 : 16);
+  b.writeUInt32LE(0x08074b50, 0); b.writeUInt32LE(e.crc, 4);
+  if (e.big) { b.writeBigUInt64LE(BigInt(e.s), 8); b.writeBigUInt64LE(BigInt(e.s), 16); }
+  else { b.writeUInt32LE(e.s, 8); b.writeUInt32LE(e.s, 12); }
+  return b;
+}
+
+function centralHeader(e) {
+  const [t, d] = dosDateTime(e.m);
+  const ex = cdExtraLen(e), n = e.nameBuf.length;
+  const b = Buffer.alloc(46 + n + ex);
+  b.writeUInt32LE(0x02014b50, 0);
+  b.writeUInt16LE(45, 4);
+  b.writeUInt16LE(ex ? 45 : 20, 6);
+  b.writeUInt16LE(0x0808, 8);
+  b.writeUInt16LE(t, 12); b.writeUInt16LE(d, 14);
+  b.writeUInt32LE(e.crc, 16);
+  b.writeUInt32LE(e.big ? U32 : e.s, 20); b.writeUInt32LE(e.big ? U32 : e.s, 24);
+  b.writeUInt16LE(n, 28); b.writeUInt16LE(ex, 30);
+  b.writeUInt32LE(e.offBig ? U32 : e.off, 42);
+  e.nameBuf.copy(b, 46);
+  if (ex) {
+    let o = 46 + n;
+    b.writeUInt16LE(1, o); b.writeUInt16LE(ex - 4, o + 2); o += 4;
+    if (e.big) { b.writeBigUInt64LE(BigInt(e.s), o); b.writeBigUInt64LE(BigInt(e.s), o + 8); o += 16; }
+    if (e.offBig) b.writeBigUInt64LE(BigInt(e.off), o);
+  }
+  return b;
+}
+
+function endRecords(plan) {
+  const n = plan.entries.length, parts = [];
+  if (plan.need64) {
+    const z = Buffer.alloc(56);
+    z.writeUInt32LE(0x06064b50, 0); z.writeBigUInt64LE(44n, 4);
+    z.writeUInt16LE(45, 12); z.writeUInt16LE(45, 14);
+    z.writeBigUInt64LE(BigInt(n), 24); z.writeBigUInt64LE(BigInt(n), 32);
+    z.writeBigUInt64LE(BigInt(plan.cdSize), 40); z.writeBigUInt64LE(BigInt(plan.cdStart), 48);
+    const l = Buffer.alloc(20);
+    l.writeUInt32LE(0x07064b50, 0);
+    l.writeBigUInt64LE(BigInt(plan.cdStart + plan.cdSize), 8); l.writeUInt32LE(1, 16);
+    parts.push(z, l);
+  }
+  const e = Buffer.alloc(22);
+  e.writeUInt32LE(0x06054b50, 0);
+  e.writeUInt16LE(Math.min(n, 0xffff), 8); e.writeUInt16LE(Math.min(n, 0xffff), 10);
+  e.writeUInt32LE(Math.min(plan.cdSize, U32), 12); e.writeUInt32LE(Math.min(plan.cdStart, U32), 16);
+  parts.push(e);
+  return Buffer.concat(parts);
+}
+
+function writeOut(res, buf) {
+  if (res.destroyed) return Promise.reject(new Error('연결 끊김'));
+  if (res.write(buf)) return Promise.resolve();
+  return new Promise((ok, bad) => {
+    const done = () => { res.off('drain', onDrain); res.off('close', onClose); };
+    const onDrain = () => { done(); ok(); };
+    const onClose = () => { done(); bad(new Error('연결 끊김')); };
+    res.once('drain', onDrain); res.once('close', onClose);
+  });
+}
+
+// 폴더를 zip 하나로 내려받기 (p 가 비어 있으면 보낼 폴더 전체)
+async function handleZip(req, res, q) {
+  const dir = resolveIn(OUTBOX, q.get('p') || '');
+  const st = dir && await outboxStat(dir);
+  if (!st || !st.isDirectory()) return sendJson(res, 404, { error: 'not found' });
+  const files = await walk(dir);
+  if (!files.length) return sendJson(res, 404, { error: 'empty' });
+  const top = dir === OUTBOX ? '' : path.basename(dir);
+  const plan = planZip(files.map(f => ({ ...f, name: top ? top + '/' + f.p : f.p })));
+  res.writeHead(200, {
+    'Content-Type': 'application/zip',
+    'Content-Length': plan.total,
+    'Content-Disposition': disposition((top || os.hostname() + '_send') + '.zip'),
+    'Cache-Control': 'no-store',
+  });
+  if (req.method === 'HEAD') return res.end();
+  try {
+    for (const e of plan.entries) {
+      await writeOut(res, localHeader(e));
+      let crc = 0, got = 0;
+      if (e.s > 0) {
+        for await (const c of fs.createReadStream(e.full, { start: 0, end: e.s - 1, highWaterMark: 4 << 20 })) {
+          crc = crc32(c, crc); got += c.length;
+          stats.sentBytes += c.length;
+          await writeOut(res, c);
+        }
+      }
+      if (got !== e.s) throw new Error('전송 중에 파일이 바뀜: ' + e.name);
+      e.crc = crc;
+      await writeOut(res, dataDescriptor(e));
+      stats.sentFiles++; stats.lastSent = e.name;
+    }
+    let batch = [], len = 0;
+    for (const e of plan.entries) {
+      const b = centralHeader(e); batch.push(b); len += b.length;
+      if (len > 1 << 20) { await writeOut(res, Buffer.concat(batch)); batch = []; len = 0; }
+    }
+    batch.push(endRecords(plan));
+    await writeOut(res, Buffer.concat(batch));
+    res.end();
+  } catch (err) {
+    if (!res.destroyed) { console.error('\n  zip 전송 중단:', err.message); res.destroy(); }
+  }
+}
+
 // ---------- routing ----------
 
 async function handle(req, res) {
@@ -365,7 +644,11 @@ async function handle(req, res) {
     return sendText(res, 404, 'PC 화면에 표시된 주소 전체(끝의 코드 포함)로 접속해 주세요.');
   }
   if (p === '/status' && local) {
-    return sendJson(res, 200, { ...stats, dest: DEST, free: await freeSpace(), addrs: addrList() });
+    return sendJson(res, 200, { ...stats, dest: DEST, free: await freeSpace(), addrs: addrList(), outbox: OUTBOX, out: outboxSummary() });
+  }
+  if (p === '/open-send' && local && req.method === 'POST') {
+    if (process.platform === 'win32') execFile('explorer.exe', [OUTBOX], () => {});
+    return sendJson(res, 200, { ok: true });
   }
 
   const prefix = '/' + TOKEN;
@@ -390,13 +673,17 @@ async function handle(req, res) {
   }
   if (sub === '/api/check' && req.method === 'POST') return handleCheck(req, res);
   if (sub === '/api/put' && req.method === 'PUT') return handlePut(req, res, url.searchParams);
+  const get = req.method === 'GET' || req.method === 'HEAD';
+  if (sub === '/api/list' && get) return handleList(req, res);
+  if (sub === '/api/get' && get) return handleGet(req, res, url.searchParams);
+  if (sub === '/api/zip' && get) return handleZip(req, res, url.searchParams);
   sendText(res, 404, 'Not found');
 }
 
 function dashboardHtml() {
   const data = JSON.stringify({ addrs: addrList(), dest: DEST }).replace(/</g, '\\u003c');
   return `<!doctype html>
-<html lang="ko"><head><meta charset="utf-8"><title>폰 → PC 전송 (PC)</title>
+<html lang="ko"><head><meta charset="utf-8"><title>폰 ↔ PC 전송 (PC)</title>
 <style>
   body{font-family:"Segoe UI","Malgun Gothic",sans-serif;background:#0f1115;color:#e8eaed;margin:0;display:flex;justify-content:center}
   main{max-width:640px;width:100%;padding:32px 20px}
@@ -415,7 +702,7 @@ function dashboardHtml() {
   .pill.on{border-color:#4ade80;color:#4ade80}
   #via{font-size:13px;margin-top:6px;color:#9aa3b2} #via.usb{color:#4ade80;font-weight:600}
 </style></head><body><main>
-<h1>폰 → PC 전송</h1>
+<h1>폰 ↔ PC 전송</h1>
 <div class="mut">이 창은 PC용 안내 화면입니다. 전송이 끝날 때까지 서버 창(검은 창)을 닫지 마세요.</div>
 <div class="card">
   <div class="row"><div id="qr"></div>
@@ -439,6 +726,14 @@ function dashboardHtml() {
   <div class="big"><span id="files">0</span>개 · <span id="bytes">0 B</span> <span class="mut" id="speed"></span></div>
   <div class="mut" id="last" style="margin-top:6px;word-break:break-all"></div>
   <div class="mut" style="margin-top:10px">저장 위치: <code id="dest"></code> <span id="free"></span></div>
+</div>
+<div class="card">
+  <div class="mut">PC → 폰 보내기</div>
+  <div class="big"><span id="sFiles">0</span>개 · <span id="sBytes">0 B</span> 보냄 <span class="mut" id="sSpeed"></span></div>
+  <div class="mut" id="sLast" style="margin-top:6px;word-break:break-all"></div>
+  <div class="mut" style="margin-top:10px">아래 폴더에 파일이나 폴더를 넣으면 폰 화면의 <b style="color:#e8eaed">PC → 폰 받기</b> 탭에 나타납니다.</div>
+  <div class="mut" style="margin-top:6px">보낼 폴더: <code id="outbox"></code> <span id="outSum"></span></div>
+  <button id="openOut">보낼 폴더 열기</button>
 </div>
 <div class="card mut">
   <b style="color:#e8eaed">가장 빠른 방법: USB 테더링</b> <span id="usbState" class="pill"></span>
@@ -496,6 +791,7 @@ function setAddrs(list){
   show();
 }
 setAddrs(D.addrs); $('dest').textContent = D.dest;
+$('openOut').onclick = () => fetch('/open-send', { method: 'POST' });
 let prev=null;
 async function poll(){
   try{
@@ -504,9 +800,17 @@ async function poll(){
     $('files').textContent = s.files.toLocaleString(); $('bytes').textContent = fmt(s.bytes);
     $('last').textContent = s.last ? '최근: ' + s.last : '';
     if (s.free != null) $('free').textContent = '(여유 ' + fmt(s.free) + ')';
+    $('sFiles').textContent = s.sentFiles.toLocaleString(); $('sBytes').textContent = fmt(s.sentBytes);
+    $('sLast').textContent = s.lastSent ? '최근: ' + s.lastSent : '';
+    $('outbox').textContent = s.outbox;
+    $('outSum').textContent = s.out.at ? '(파일 ' + s.out.files.toLocaleString() + '개 · ' + fmt(s.out.bytes) + ')' : '';
     const now = performance.now();
-    if (prev) { const v=(s.bytes-prev.b)/((now-prev.t)/1000); $('speed').textContent = v>1024 ? '· '+fmt(v)+'/s' : ''; }
-    prev = {b:s.bytes,t:now};
+    if (prev) {
+      const dt = (now-prev.t)/1000, v=(s.bytes-prev.b)/dt, w=(s.sentBytes-prev.o)/dt;
+      $('speed').textContent = v>1024 ? '· '+fmt(v)+'/s' : '';
+      $('sSpeed').textContent = w>1024 ? '· '+fmt(w)+'/s' : '';
+    }
+    prev = {b:s.bytes,o:s.sentBytes,t:now};
   }catch{ $('speed').textContent='· 서버가 꺼져 있습니다'; }
 }
 setInterval(poll, 1000); poll();
@@ -573,8 +877,10 @@ async function start() {
   };
 
   {
-    console.log('\n  폰 -> PC 전송 서버가 켜졌습니다.\n');
-    console.log('  저장 위치 : ' + DEST);
+    console.log('\n  폰 <-> PC 전송 서버가 켜졌습니다.\n');
+    console.log('  받은 파일 저장 위치 : ' + DEST);
+    console.log('  폰으로 보낼 폴더    : ' + OUTBOX);
+    console.log('    (이 폴더에 넣은 파일이 폰 화면의 [PC → 폰 받기] 탭에 나타납니다)');
     printAddrs();
     console.log('    * 폰에 인증서 경고가 뜨면 [고급] -> [...(안전하지 않음)(으)로 이동] 을 누르세요 (처음 한 번).');
     console.log(`    * 예비(HTTP, 화면 켜짐 유지 안 됨): 같은 주소에서 https -> http, 포트 ${HTTPS_PORT} -> ${HTTP_PORT}`);
@@ -597,16 +903,20 @@ async function start() {
       } finally { busy = false; }
     }, 2000).unref();
 
-    let lastBytes = 0, lastFiles = 0, shown = false;
+    let last = '', lastIn = 0, lastOut = 0, shown = false;
     setInterval(() => {
-      if (stats.bytes === lastBytes && stats.files === lastFiles) {
+      const key = [stats.files, stats.bytes, stats.sentFiles, stats.sentBytes].join();
+      if (key === last) {
         if (shown) { process.stdout.write('\n'); shown = false; }
         return;
       }
-      const speed = stats.bytes - lastBytes;
-      lastBytes = stats.bytes; lastFiles = stats.files;
+      const vIn = stats.bytes - lastIn, vOut = stats.sentBytes - lastOut;
+      last = key; lastIn = stats.bytes; lastOut = stats.sentBytes;
       if (process.stdout.isTTY) {
-        process.stdout.write(`\r  받은 파일 ${stats.files}개 · ${fmtBytes(stats.bytes)} · ${fmtBytes(speed)}/s        `);
+        const parts = [];
+        if (stats.bytes || stats.files) parts.push(`받음 ${stats.files}개 · ${fmtBytes(stats.bytes)} · ${fmtBytes(vIn)}/s`);
+        if (stats.sentBytes || stats.sentFiles) parts.push(`보냄 ${stats.sentFiles}개 · ${fmtBytes(stats.sentBytes)} · ${fmtBytes(vOut)}/s`);
+        process.stdout.write(`\r  ${parts.join('  |  ')}        `);
         shown = true;
       }
     }, 1000).unref();

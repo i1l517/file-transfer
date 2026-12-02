@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>폰 → PC 전송</title>
+<title>폰 ↔ PC 전송</title>
 <style>
   :root { --bg:#f4f5f7; --card:#fff; --fg:#16181d; --mut:#6b7280; --acc:#2563eb; --ok:#16a34a; --bad:#dc2626; --line:#e5e7eb; --track:#e5e7eb; }
   @media (prefers-color-scheme: dark) {
@@ -33,12 +33,27 @@
   #msg { margin-top:12px; font-size:14px; }
   #msg.bad { color:var(--bad); } #msg.ok { color:var(--ok); font-weight:600; }
   #fails { font-size:12px; color:var(--bad); margin-top:8px; max-height:160px; overflow:auto; word-break:break-all; }
+  .tabs { display:flex; gap:6px; margin-top:14px; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:4px; }
+  .tabs button { flex:1; border:0; background:transparent; color:var(--mut); font:inherit; font-size:15px; font-weight:600; padding:10px 6px; border-radius:9px; cursor:pointer; }
+  .tabs button.on { background:var(--acc); color:#fff; }
+  .rhead { display:flex; align-items:center; gap:8px; }
+  .crumb { flex:1; font-size:14px; overflow-x:auto; white-space:nowrap; }
+  .crumb a { color:var(--acc); text-decoration:none; cursor:pointer; }
+  .mini { border:1px solid var(--line); background:transparent; color:var(--acc); border-radius:8px; padding:6px 10px; font:inherit; font-size:13px; cursor:pointer; white-space:nowrap; text-decoration:none; }
+  a.btn { text-decoration:none; margin-top:12px; }
+  .list { margin-top:10px; border-top:1px solid var(--line); }
+  .row { display:flex; align-items:center; gap:10px; padding:10px 2px; border-bottom:1px solid var(--line); text-decoration:none; color:var(--fg); }
+  .row .ic { width:22px; text-align:center; flex:none; }
+  .row .nm { flex:1; min-width:0; }
+  .row .nm div:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:15px; }
+  .row .nm div:last-child { font-size:12px; color:var(--mut); font-variant-numeric:tabular-nums; }
+  .row.dir { cursor:pointer; }
   [hidden] { display:none !important; }
 </style>
 </head>
 <body>
 <main>
-  <h1>폰 → PC 전송</h1>
+  <h1>폰 ↔ PC 전송</h1>
   <div class="mut" id="info" style="word-break:break-all">PC에 연결 중…</div>
   <div id="via" hidden style="font-size:13px;font-weight:600;margin-top:6px"></div>
   <div id="sec" hidden style="font-size:13px;margin-top:8px;color:var(--bad)">
@@ -46,6 +61,27 @@
     <a id="secLink" href="#" style="color:var(--acc);font-weight:600">HTTPS 주소로 다시 열기</a>
   </div>
 
+  <div class="tabs">
+    <button id="tabSendBtn" class="on">폰 → PC 보내기</button>
+    <button id="tabRecvBtn">PC → 폰 받기</button>
+  </div>
+
+  <section id="tabRecv" hidden>
+    <div class="card">
+      <div class="rhead"><div class="crumb" id="crumb"></div><button class="mini" id="reload">새로고침</button></div>
+      <a class="btn" id="zipBtn" href="#">이 폴더 전체 받기 (zip)</a>
+      <div class="mut" id="recvSum" style="margin-top:10px"></div>
+      <div class="list" id="list"></div>
+      <div class="mut" id="recvMsg" style="margin-top:12px"></div>
+    </div>
+    <div class="mut" style="margin-top:14px;line-height:1.6">
+      PC에서 <b>보낼 폴더</b>에 넣은 파일이 여기에 나타납니다. 파일을 누르면 바로 받아지고, 폰의 <b>다운로드</b> 폴더에 저장됩니다.
+      다운로드는 브라우저가 따로 처리하므로 보통 화면을 꺼도 계속 받아집니다(진행 상황은 알림창에서 볼 수 있습니다).
+      폴더째 받으면 zip 파일 하나로 받아지고, 내 파일 앱에서 압축을 풀면 폴더 구조가 그대로 나옵니다.
+    </div>
+  </section>
+
+  <section id="tabSend">
   <div class="card">
     <label class="btn" id="dirBtn">폴더 선택
       <input type="file" id="dir" webkitdirectory multiple hidden>
@@ -84,6 +120,7 @@
   <div class="mut" style="margin-top:14px;line-height:1.6">
     전송 중에는 이 탭을 열어 둔 채로 두세요(다른 앱으로 전환하거나 전원 버튼으로 화면을 끄면 멈춥니다). HTTPS 주소로 접속하면 전송이 끝날 때까지 화면이 자동으로 켜져 있습니다. 중간에 끊겨도 같은 폴더를 다시 선택하면 이미 보낸 파일은 건너뛰고 이어서 보냅니다.
   </div>
+  </section>
 </main>
 
 <script>
@@ -358,6 +395,126 @@ document.addEventListener('visibilitychange', () => {
   else if (!userStopped && items.some(i => i.st === 3)) retryFailed();
 });
 window.addEventListener('beforeunload', e => { if (running) { e.preventDefault(); e.returnValue = ''; } });
+
+// ---------- PC -> 폰 받기 ----------
+
+let recvFiles = null, recvTrunc = false, recvDir = '';
+const ROW_LIMIT = 2000;
+
+function showTab(recv) {
+  $('tabRecv').hidden = !recv; $('tabSend').hidden = recv;
+  $('tabRecvBtn').classList.toggle('on', recv); $('tabSendBtn').classList.toggle('on', !recv);
+  if (!recv) recvDir = '';
+  history.replaceState({ d: recvDir }, '', recv ? '#recv' : location.pathname + location.search);
+  if (recv) loadList();
+}
+
+async function loadList() {
+  $('recvMsg').textContent = '목록을 불러오는 중…';
+  try {
+    const r = await fetch('api/list', { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    recvFiles = j.files; recvTrunc = j.truncated;
+    $('recvMsg').textContent = recvTrunc ? '파일이 너무 많아 일부만 표시합니다.' : '';
+  } catch {
+    recvFiles = recvFiles || [];
+    $('recvMsg').textContent = 'PC에서 목록을 받지 못했습니다. PC의 서버 창이 켜져 있는지 확인하세요.';
+  }
+  renderList();
+}
+
+function openDir(d) {
+  recvDir = d;
+  history.pushState({ d }, '', '#recv');
+  renderList();
+  window.scrollTo(0, 0);
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function row(href, icon, name, sub) {
+  const r = el(href ? 'a' : 'div', 'row');
+  if (href) { r.href = href; r.setAttribute('download', ''); }
+  const nm = el('div', 'nm');
+  nm.append(el('div', '', name), el('div', '', sub));
+  r.append(el('span', 'ic', icon), nm);
+  return r;
+}
+
+function renderList() {
+  if (!recvFiles) return;
+  const pre = recvDir ? recvDir + '/' : '';
+  const dirs = new Map(), files = [];
+  let n = 0, bytes = 0;
+  for (const [p, s, m] of recvFiles) {
+    if (!p.startsWith(pre)) continue;
+    n++; bytes += s;
+    const rest = p.slice(pre.length), k = rest.indexOf('/');
+    if (k < 0) files.push([p, rest, s, m]);
+    else {
+      const d = rest.slice(0, k), v = dirs.get(d) || { n: 0, s: 0 };
+      v.n++; v.s += s; dirs.set(d, v);
+    }
+  }
+  if (recvDir && !n) { recvDir = ''; return renderList(); } // PC에서 폴더가 사라진 경우
+
+  // 위치 표시: 보낼 폴더 / a / b
+  const c = $('crumb'); c.textContent = '';
+  const segs = recvDir ? recvDir.split('/') : [];
+  const home = el('a', '', '보낼 폴더'); home.onclick = () => openDir(''); c.append(home);
+  segs.forEach((s, i) => {
+    c.append(' / ');
+    const a = el('a', '', s); a.onclick = () => openDir(segs.slice(0, i + 1).join('/')); c.append(a);
+  });
+
+  $('zipBtn').hidden = !n;
+  $('zipBtn').href = 'api/zip?p=' + encodeURIComponent(recvDir);
+  $('zipBtn').textContent = (recvDir ? '이 폴더 전체 받기' : '전체 받기') + ' (zip · ' + fmtBytes(bytes) + ')';
+  $('recvSum').textContent = n ? '파일 ' + n.toLocaleString() + '개 · ' + fmtBytes(bytes) : '';
+
+  const list = $('list'); list.textContent = '';
+  let shown = 0;
+  for (const [d, v] of dirs) {
+    if (shown++ >= ROW_LIMIT) break;
+    const full = pre + d;
+    const r = row(null, '📁', d, '파일 ' + v.n.toLocaleString() + '개 · ' + fmtBytes(v.s));
+    r.classList.add('dir');
+    r.onclick = () => openDir(full);
+    const z = el('a', 'mini', 'zip');
+    z.href = 'api/zip?p=' + encodeURIComponent(full); z.setAttribute('download', '');
+    z.onclick = e => e.stopPropagation();
+    r.append(z);
+    list.append(r);
+  }
+  for (const [p, name, s, m] of files) {
+    if (shown++ >= ROW_LIMIT) break;
+    list.append(row('api/get?p=' + encodeURIComponent(p), '📄', name,
+      fmtBytes(s) + (m ? ' · ' + new Date(m).toLocaleDateString() : '')));
+  }
+  if (shown > ROW_LIMIT) list.append(el('div', 'mut', '항목이 많아 ' + ROW_LIMIT.toLocaleString() + '개까지만 표시합니다. 나머지는 zip으로 받으세요.'));
+  if (!n && !$('recvMsg').textContent.startsWith('PC에서')) {
+    $('recvMsg').textContent = 'PC의 보낼 폴더가 비어 있습니다. PC에서 보낼 폴더에 파일을 넣은 뒤 새로고침을 누르세요.';
+  }
+}
+
+$('tabSendBtn').onclick = () => showTab(false);
+$('tabRecvBtn').onclick = () => showTab(true);
+$('reload').onclick = loadList;
+window.addEventListener('popstate', e => {
+  if ($('tabRecv').hidden) return;
+  recvDir = (e.state && e.state.d) || '';
+  renderList();
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && !$('tabRecv').hidden) loadList();
+});
+if (location.hash === '#recv') showTab(true);
 
 if (!('webkitdirectory' in HTMLInputElement.prototype)) { $('dirBtn').hidden = true; $('noDir').hidden = false; }
 

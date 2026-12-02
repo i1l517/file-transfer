@@ -17,3 +17,6 @@ node_modules/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# PC -> 폰 보낼 파일 (기본 보낼 폴더)
+send/
