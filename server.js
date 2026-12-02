@@ -422,6 +422,38 @@ function disposition(name) {
   return `attachment; filename="${ascii}"; filename*=UTF-8''${enc}`;
 }
 
+// 폰 화면에 다운로드 진행률을 보여 주기 위한 기록. 폰 페이지가 링크마다 붙인 id 로 구분한다.
+// 브라우저가 끊긴 다운로드를 이어받으면 같은 id 로 새 요청이 오고, 그 요청이 기록을 대신한다.
+// files/filesDone: zip 이면 안에 든 파일 수와 다 보낸 파일 수 (폰 화면의 "파일 3 / 120" 표시용)
+const downloads = new Map(); // id -> { name, total, sent, state: 'active'|'done'|'fail', files, filesDone, at }
+const DL_ID = /^[a-z0-9]{6,32}$/;
+
+function trackDownload(id, name, total, start, files = 1) {
+  if (!id || !DL_ID.test(id)) return { add() {}, fileDone() {}, end() {} };
+  const now = Date.now();
+  for (const [k, v] of downloads) if (now - v.at > 6 * 3600e3) downloads.delete(k);
+  const d = { name, total, sent: start, state: 'active', files, filesDone: 0, at: now };
+  downloads.set(id, d);
+  return {
+    add(n) { d.sent += n; d.at = Date.now(); },
+    fileDone() { d.filesDone++; },
+    end(ok) {
+      if (d.state !== 'active') return;
+      d.state = ok ? 'done' : 'fail'; d.at = Date.now();
+      if (ok) d.filesDone = d.files;
+    },
+  };
+}
+
+function handleProgress(req, res, q) {
+  const r = {};
+  for (const id of String(q.get('ids') || '').split(',').slice(0, 200)) {
+    const d = downloads.get(id);
+    if (d) r[id] = [d.total, d.sent, d.state, d.files, d.filesDone];
+  }
+  sendJson(res, 200, { r });
+}
+
 async function handleList(req, res) {
   const files = await walk(OUTBOX);
   sendJson(res, 200, { dir: OUTBOX, truncated: files.length >= LIST_LIMIT, files: files.map(f => [f.p, f.s, f.m]) });
@@ -459,11 +491,13 @@ async function handleGet(req, res, q) {
   headers['Content-Length'] = size ? end - start + 1 : 0;
   res.writeHead(code, headers);
   if (req.method === 'HEAD') return res.end();
-  if (size === 0) { stats.sentFiles++; stats.lastSent = rel; return res.end(); }
+  const dl = trackDownload(q.get('id'), path.basename(full), size, start);
+  if (size === 0) { stats.sentFiles++; stats.lastSent = rel; dl.end(true); return res.end(); }
   const rs = fs.createReadStream(full, { start, end, highWaterMark: 4 << 20 });
-  rs.on('data', c => { stats.sentBytes += c.length; });
+  rs.on('data', c => { stats.sentBytes += c.length; dl.add(c.length); });
   pipeline(rs, res, err => {
     if (!err && end === size - 1) { stats.sentFiles++; stats.lastSent = rel; }
+    dl.end(!err);
   });
 }
 
@@ -603,31 +637,36 @@ async function handleZip(req, res, q) {
     'Cache-Control': 'no-store',
   });
   if (req.method === 'HEAD') return res.end();
+  const dl = trackDownload(q.get('id'), (top || os.hostname() + '_send') + '.zip', plan.total, 0, plan.entries.length);
+  const out = async b => { await writeOut(res, b); dl.add(b.length); };
   try {
     for (const e of plan.entries) {
-      await writeOut(res, localHeader(e));
+      await out(localHeader(e));
       let crc = 0, got = 0;
       if (e.s > 0) {
         for await (const c of fs.createReadStream(e.full, { start: 0, end: e.s - 1, highWaterMark: 4 << 20 })) {
           crc = crc32(c, crc); got += c.length;
           stats.sentBytes += c.length;
-          await writeOut(res, c);
+          await out(c);
         }
       }
       if (got !== e.s) throw new Error('전송 중에 파일이 바뀜: ' + e.name);
       e.crc = crc;
-      await writeOut(res, dataDescriptor(e));
+      await out(dataDescriptor(e));
+      dl.fileDone();
       stats.sentFiles++; stats.lastSent = e.name;
     }
     let batch = [], len = 0;
     for (const e of plan.entries) {
       const b = centralHeader(e); batch.push(b); len += b.length;
-      if (len > 1 << 20) { await writeOut(res, Buffer.concat(batch)); batch = []; len = 0; }
+      if (len > 1 << 20) { await out(Buffer.concat(batch)); batch = []; len = 0; }
     }
     batch.push(endRecords(plan));
-    await writeOut(res, Buffer.concat(batch));
+    await out(Buffer.concat(batch));
     res.end();
+    dl.end(true);
   } catch (err) {
+    dl.end(false);
     if (!res.destroyed) { console.error('\n  zip 전송 중단:', err.message); res.destroy(); }
   }
 }
@@ -677,6 +716,7 @@ async function handle(req, res) {
   if (sub === '/api/list' && get) return handleList(req, res);
   if (sub === '/api/get' && get) return handleGet(req, res, url.searchParams);
   if (sub === '/api/zip' && get) return handleZip(req, res, url.searchParams);
+  if (sub === '/api/progress' && get) return handleProgress(req, res, url.searchParams);
   sendText(res, 404, 'Not found');
 }
 

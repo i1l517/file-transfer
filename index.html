@@ -48,6 +48,8 @@
   .row .nm div:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:15px; }
   .row .nm div:last-child { font-size:12px; color:var(--mut); font-variant-numeric:tabular-nums; }
   .row.dir { cursor:pointer; }
+  #dlMsg { margin-top:12px; font-size:14px; }
+  #dlMsg.bad { color:var(--bad); } #dlMsg.ok { color:var(--ok); font-weight:600; }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -67,6 +69,19 @@
   </div>
 
   <section id="tabRecv" hidden>
+    <div class="card" id="dlCard" hidden>
+      <div class="rhead"><b style="flex:1" id="dlTitle">받는 중</b><button class="mini" id="dlClear">지우기</button></div>
+      <div class="pct"><span id="dlPct">0</span>%</div>
+      <div class="bar" id="dlBar"><i id="dlFill"></i></div>
+      <div class="grid">
+        <div><span class="mut">파일</span><b id="dlCnt">0 / 0</b></div>
+        <div><span class="mut">용량</span><b id="dlSize">0 / 0</b></div>
+        <div><span class="mut">속도</span><b id="dlSpeed">-</b></div>
+        <div><span class="mut">남은 시간</span><b id="dlEta">-</b></div>
+      </div>
+      <div class="act" id="dlAct"></div>
+      <div id="dlMsg"></div>
+    </div>
     <div class="card">
       <div class="rhead"><div class="crumb" id="crumb"></div><button class="mini" id="reload">새로고침</button></div>
       <a class="btn" id="zipBtn" href="#">이 폴더 전체 받기 (zip)</a>
@@ -76,7 +91,7 @@
     </div>
     <div class="mut" style="margin-top:14px;line-height:1.6">
       PC에서 <b>보낼 폴더</b>에 넣은 파일이 여기에 나타납니다. 파일을 누르면 바로 받아지고, 폰의 <b>다운로드</b> 폴더에 저장됩니다.
-      다운로드는 브라우저가 따로 처리하므로 보통 화면을 꺼도 계속 받아집니다(진행 상황은 알림창에서 볼 수 있습니다).
+      진행 상황은 이 화면 위쪽에 표시됩니다. 다운로드는 브라우저가 따로 처리하므로 보통 화면을 꺼도 계속 받아집니다(알림창에서도 볼 수 있습니다).
       폴더째 받으면 zip 파일 하나로 받아지고, 내 파일 앱에서 압축을 풀면 폴더 구조가 그대로 나옵니다.
     </div>
   </section>
@@ -447,6 +462,127 @@ function row(href, icon, name, sub) {
   return r;
 }
 
+// ---- 다운로드 진행 상황 ----
+// 다운로드 자체는 브라우저가 하므로, 링크마다 id 를 붙여 두고 PC가 그 id 로 얼마나 보냈는지 물어본다.
+// 화면에는 이번에 받기 시작한 것들을 모두 합친 진행 상황(파일 수, 용량, 속도, 남은 시간)을 보여 준다.
+
+let dls = [];          // { id, name, t0, total, sent, files, filesDone, state: wait|active|done|fail, restored }
+let dlTimer = null, dlSamples = [];
+
+function newId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toString(16).padStart(2, '0')).join('');
+}
+function saveDls() {
+  try {
+    sessionStorage.setItem('dls', JSON.stringify(dls.map(d => ({ id: d.id, name: d.name, t0: d.t0, total: d.total, files: d.files }))));
+  } catch {}
+}
+function restoreDls() {
+  try {
+    dls = (JSON.parse(sessionStorage.getItem('dls')) || [])
+      .map(d => ({ ...d, sent: 0, filesDone: 0, state: 'wait', restored: true }));
+  } catch { dls = []; }
+}
+
+// 다운로드 링크에 id 를 붙이고, 누르면 진행 상황에 더한다 (누를 때마다 새 id).
+// 크기/파일 수는 목록에서 아는 값으로 먼저 채우고, PC가 응답하면 정확한 값으로 바꾼다.
+function dlLink(a, base, name, size, files) {
+  const arm = () => { a.href = base + '&id=' + newId(); };
+  arm();
+  a.setAttribute('download', '');
+  a.onclick = e => {
+    e.stopPropagation();
+    const id = new URL(a.href).searchParams.get('id');
+    // 앞의 묶음이 모두 끝났으면 새 묶음으로 시작
+    if (!dls.some(d => d.state === 'wait' || d.state === 'active')) { dls = []; dlSamples = []; }
+    dls.push({ id, name, t0: Date.now(), total: size, sent: 0, files, filesDone: 0, state: 'wait' });
+    saveDls(); renderDls(); pollDls();
+    setTimeout(arm, 0); // 브라우저가 지금 주소로 다운로드를 시작한 뒤에 바꾼다
+  };
+}
+
+async function pollDls() {
+  clearTimeout(dlTimer); dlTimer = null;
+  const ids = dls.filter(d => d.state !== 'done' && Date.now() - d.t0 < 3600e3).map(d => d.id);
+  if (!ids.length) return;
+  if (document.visibilityState === 'visible') {
+    try {
+      const j = await (await fetch('api/progress?ids=' + ids.join(','), { cache: 'no-store' })).json();
+      dls = dls.filter(d => j.r[d.id] || !d.restored); // PC가 모르는 옛 항목(서버 재시작 등)은 버린다
+      for (const d of dls) {
+        const v = j.r[d.id];
+        if (v) { [d.total, d.sent, d.state, d.files, d.filesDone] = v; d.restored = false; }
+      }
+      saveDls();
+    } catch {}
+    renderDls();
+  }
+  dlTimer = setTimeout(pollDls, 700);
+}
+
+function renderDls() {
+  $('dlCard').hidden = !dls.length;
+  if (!dls.length) return;
+  let total = 0, sent = 0, files = 0, filesDone = 0, failLeft = 0;
+  for (const d of dls) {
+    const got = d.state === 'done' ? d.total : Math.min(d.sent, d.total);
+    total += d.total; sent += got; files += d.files; filesDone += d.filesDone;
+    if (d.state === 'fail') failLeft += d.total - got;
+  }
+  const live = dls.filter(d => d.state === 'wait' || d.state === 'active');
+  const fails = dls.filter(d => d.state === 'fail');
+  const busy = live.length > 0;
+
+  const pct = total ? sent / total * 100 : (busy ? 0 : 100);
+  $('dlPct').textContent = pct >= 100 ? '100' : pct.toFixed(1);
+  $('dlFill').style.width = Math.min(100, pct) + '%';
+  $('dlBar').classList.toggle('done', !busy && !fails.length);
+  $('dlCnt').textContent = filesDone.toLocaleString() + ' / ' + files.toLocaleString();
+  $('dlSize').textContent = fmtBytes(sent) + ' / ' + fmtBytes(total);
+  $('dlTitle').textContent = busy ? '받는 중' : fails.length ? '일부를 받지 못했습니다' : '받기 완료';
+  $('dlClear').hidden = busy;
+
+  // 전체 속도: 최근 6초 동안 늘어난 양 (이어받기로 값이 줄면 새로 잰다)
+  const now = performance.now();
+  if (busy) {
+    if (dlSamples.length && sent < dlSamples[dlSamples.length - 1][1]) dlSamples = [];
+    dlSamples.push([now, sent]);
+    while (dlSamples.length > 2 && now - dlSamples[0][0] > 6000) dlSamples.shift();
+  } else dlSamples = [];
+  let speed = 0;
+  if (dlSamples.length > 1) {
+    const [t0, b0] = dlSamples[0];
+    speed = (sent - b0) / ((now - t0) / 1000);
+  }
+  const fast = busy && speed > 1024;
+  $('dlSpeed').textContent = fast ? fmtBytes(speed) + '/s' : '-';
+  $('dlEta').textContent = fast ? fmtTime((total - sent - failLeft) / speed) : '-';
+
+  // 지금 받고 있는 것
+  const act = $('dlAct'); act.textContent = '';
+  for (const d of live.slice(0, 5)) {
+    const row = document.createElement('div');
+    const a = document.createElement('span'); a.textContent = '‎' + d.name;
+    const b = document.createElement('span');
+    b.textContent = d.state === 'wait' ? '대기 중' : d.total ? Math.floor(Math.min(d.sent, d.total) / d.total * 100) + '%' : '';
+    row.append(a, b); act.append(row);
+  }
+
+  const m = $('dlMsg');
+  const stuck = live.some(d => d.state === 'wait' && Date.now() - d.t0 > 20000);
+  if (fails.length) {
+    m.className = 'bad';
+    m.textContent = fails.length + '개를 받지 못했습니다(' + fails.map(d => d.name).slice(0, 3).join(', ') +
+      (fails.length > 3 ? ' 외' : '') + '). 브라우저 다운로드 목록에서 다시 시도하거나, 아래에서 다시 눌러 주세요.';
+  } else if (stuck) {
+    m.className = '';
+    m.textContent = '다운로드가 시작되지 않은 항목이 있습니다. 브라우저의 다운로드 목록이나 알림을 확인하세요.';
+  } else if (!busy) {
+    m.className = 'ok';
+    m.textContent = '완료! 파일 ' + files.toLocaleString() + '개(' + fmtBytes(total) + ')를 모두 받았습니다.';
+  } else { m.className = ''; m.textContent = ''; }
+}
+
 function renderList() {
   if (!recvFiles) return;
   const pre = recvDir ? recvDir + '/' : '';
@@ -474,7 +610,7 @@ function renderList() {
   });
 
   $('zipBtn').hidden = !n;
-  $('zipBtn').href = 'api/zip?p=' + encodeURIComponent(recvDir);
+  dlLink($('zipBtn'), 'api/zip?p=' + encodeURIComponent(recvDir), (segs.length ? segs[segs.length - 1] : '전체') + '.zip', bytes, n);
   $('zipBtn').textContent = (recvDir ? '이 폴더 전체 받기' : '전체 받기') + ' (zip · ' + fmtBytes(bytes) + ')';
   $('recvSum').textContent = n ? '파일 ' + n.toLocaleString() + '개 · ' + fmtBytes(bytes) : '';
 
@@ -487,15 +623,17 @@ function renderList() {
     r.classList.add('dir');
     r.onclick = () => openDir(full);
     const z = el('a', 'mini', 'zip');
-    z.href = 'api/zip?p=' + encodeURIComponent(full); z.setAttribute('download', '');
-    z.onclick = e => e.stopPropagation();
+    dlLink(z, 'api/zip?p=' + encodeURIComponent(full), d + '.zip', v.s, v.n);
     r.append(z);
     list.append(r);
   }
   for (const [p, name, s, m] of files) {
     if (shown++ >= ROW_LIMIT) break;
-    list.append(row('api/get?p=' + encodeURIComponent(p), '📄', name,
-      fmtBytes(s) + (m ? ' · ' + new Date(m).toLocaleDateString() : '')));
+    const r = row(null, '📄', name, fmtBytes(s) + (m ? ' · ' + new Date(m).toLocaleDateString() : ''));
+    const a = el('a', 'row');
+    a.append(...r.childNodes);
+    dlLink(a, 'api/get?p=' + encodeURIComponent(p), name, s, 1);
+    list.append(a);
   }
   if (shown > ROW_LIMIT) list.append(el('div', 'mut', '항목이 많아 ' + ROW_LIMIT.toLocaleString() + '개까지만 표시합니다. 나머지는 zip으로 받으세요.'));
   if (!n && !$('recvMsg').textContent.startsWith('PC에서')) {
@@ -512,8 +650,10 @@ window.addEventListener('popstate', e => {
   renderList();
 });
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && !$('tabRecv').hidden) loadList();
+  if (document.visibilityState === 'visible' && !$('tabRecv').hidden) { loadList(); pollDls(); }
 });
+$('dlClear').onclick = () => { dls = []; dlSamples = []; saveDls(); renderDls(); };
+restoreDls(); renderDls(); pollDls();
 if (location.hash === '#recv') showTab(true);
 
 if (!('webkitdirectory' in HTMLInputElement.prototype)) { $('dirBtn').hidden = true; $('noDir').hidden = false; }
